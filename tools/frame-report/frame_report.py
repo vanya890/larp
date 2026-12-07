@@ -10,6 +10,8 @@ import statistics
 HOST = {
     "ms": r"fps, ([\d.]+) ms/frame",
     "prep": r"\(([\d.]+) ms preparing",
+    "gpu_ms": r"; ([\d.]+) ms on the GPU",
+    "gpu_busy_pct": r"the card about ([\d.]+)% busy",
     "draws": r"(\d+) draws/frame",
     "dropped": r"dropped per frame: ([\d.]+)",
 }
@@ -261,8 +263,25 @@ def summarize(rows):
         ]
         return round(max(ratios), 2) if ratios else None
 
+    def window_values(key):
+        return [r[key] for r in rows if r.get(key) is not None]
+
+    def window_percentile(key, fraction):
+        values = sorted(window_values(key))
+        if not values:
+            return None
+        rank = (len(values) - 1) * fraction
+        lower = int(rank)
+        upper = min(lower + 1, len(values) - 1)
+        return round(
+            values[lower] + (values[upper] - values[lower]) * (rank - lower),
+            3,
+        )
+
     changes = [r["interval_change_p95_ms"] for r in rows if r.get("interval_change_p95_ms") is not None]
     metrics = {k: average(k) for k in (*HOST, *CARD)}
+    gpu_times = window_values("gpu_ms")
+    gpu_busy = window_values("gpu_busy_pct")
     memory = dict(
         peak_vram_used_mb=peak("vram_used_mb"),
         peak_vram_budget_percent=peak_percent("vram_used_mb", "vram_budget_mb"),
@@ -276,6 +295,12 @@ def summarize(rows):
         frames=sum(r["frames"] for r in rows),
         fps=round(1000 / metrics["ms"], 2),
         median_window_p95=statistics.median(r["p95"] for r in rows),
+        median_window_gpu_ms=statistics.median(gpu_times) if gpu_times else None,
+        p95_window_gpu_ms=window_percentile("gpu_ms", 0.95),
+        peak_window_gpu_ms=max(gpu_times, default=None),
+        median_window_gpu_busy_pct=statistics.median(gpu_busy) if gpu_busy else None,
+        p95_window_gpu_busy_pct=window_percentile("gpu_busy_pct", 0.95),
+        peak_window_gpu_busy_pct=max(gpu_busy, default=None),
         median_window_interval_change_p95_ms=statistics.median(changes) if changes else None,
         worst=max(r["worst"] for r in rows),
         **metrics,
