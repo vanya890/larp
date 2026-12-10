@@ -27,12 +27,18 @@ a measurement. Older logs without the change statistic leave it blank.
 These timings describe title presents; display scanout and generated frames
 need a separate measurement.
 
-The frame summary also reports optional `gpu_ms` (GPU execution time) and
-`gpu_busy_pct` (card-busy percentage) when the log contains them; these do
-not require `LARP_CARD_TIMES`.
+The frame summary reports `gpu_wait_ms`, the host time blocked waiting for the
+GPU per frame. It can round to 0.0 while the GPU continues working.
+`gpu_busy_pct` estimates the share of time at least one monitored queue had
+work queued. Both come from the standard frame summary and do not require
+`LARP_CARD_TIMES`.
 The JSON summary reports frame-weighted means and unweighted window
-distribution (`median_window_gpu_ms`, `p95_window_gpu_ms`,
-`peak_window_gpu_ms`, and equivalent `gpu_busy_pct` fields). CSV retains
+distribution (`median_window_gpu_wait_ms`, `p95_window_gpu_wait_ms`,
+`peak_window_gpu_wait_ms`, and equivalent `gpu_busy_pct` fields). CSV retains
+each window value.
+The JSON summary reports frame-weighted means and unweighted window
+distribution (`median_window_gpu_wait_ms`, `p95_window_gpu_wait_ms`,
+`peak_window_gpu_wait_ms`, and equivalent `gpu_busy_pct` fields). CSV retains
 each window value.
 
 Detailed queue-timing columns need `LARP_CARD_TIMES=1` and a matching frame
