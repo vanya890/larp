@@ -25,6 +25,7 @@ mod shader;
 mod startup_report;
 mod subrender;
 mod translate;
+mod update;
 mod ziplogs;
 
 use std::path::{Path, PathBuf};
@@ -147,6 +148,9 @@ enum Command {
         /// Actually start the title. Without it, stop after binding.
         #[arg(long)]
         execute: bool,
+        /// Skip the read-only check for a newer stable release.
+        #[arg(long)]
+        no_update_check: bool,
         /// The console model the title sees (device type, memory). Without
         /// it, the one chosen in the settings menu, else Series X.
         #[arg(long, value_enum)]
@@ -274,6 +278,7 @@ fn main() -> Result<()> {
             unimplemented,
             strict,
             execute,
+            no_update_check,
             console,
             stream_budget,
             card_budget,
@@ -306,6 +311,9 @@ fn main() -> Result<()> {
             // The start options chosen in the settings menu, where the
             // environment and the command line leave them.
             let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
+            if execute && !no_update_check {
+                update::notify_if_available();
+            }
             if let Some(host) = host {
                 advisor::check(
                     read.and_then(|(mb, same_profile)| same_profile.then_some(mb)),
