@@ -76,6 +76,11 @@ use windows::core::Interface;
 /// D3D12's tile.
 const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 
+// A SteamOS/RADV repro loses the device when a single NULL mapping call exceeds 8 MiB.
+// Apply the conservative cap to AMD/Wine; other adapters retain the existing batching.
+const WINE_AMD_UNMAP_MAX_BYTES: u64 = 8 * 1024 * 1024;
+const WINE_AMD_UNMAP_MAX_TILES: u32 = (WINE_AMD_UNMAP_MAX_BYTES / TILE) as u32;
+
 /// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
 const IDLE_US: u64 = 2_000_000;
 
@@ -574,10 +579,12 @@ pub(crate) fn send(host: &crate::host::Host) {
         PENDING.store(!to_map.is_empty() || !idle.is_empty() || !dead.is_empty(), Ordering::Release);
     }
     if !unmaps.is_empty() {
-        host.tiles_send(true, |queue| update(queue, &mut unmaps));
+        let max_unmap_tiles =
+            (crate::host::on_wine() && host.is_amd()).then_some(WINE_AMD_UNMAP_MAX_TILES);
+        host.tiles_send(true, |queue| update(queue, &mut unmaps, max_unmap_tiles));
     }
     if !maps.is_empty() {
-        host.tiles_send(false, |queue| update(queue, &mut maps));
+        host.tiles_send(false, |queue| update(queue, &mut maps, None));
     }
     if geometry {
         host.geometry_tiles_sent();
@@ -588,38 +595,94 @@ pub(crate) fn send(host: &crate::host::Host) {
     }
 }
 
-/// `ops` on `queue`: one `UpdateTileMappings` a buffer and heap (to NULL: a buffer).
-fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
-    let key = |o: &Op| (o.resource.as_raw() as usize, o.heap.as_ref().map_or(0, |h| h.0.as_raw() as usize));
-    ops.sort_by_key(key);
+/// Apply each resource/heap group; large AMD/Wine unmaps are split into bounded calls.
+fn update(queue: &ID3D12CommandQueue, ops: &mut [Op], max_unmap_tiles: Option<u32>) {
+    let key = |o: &Op| {
+        (
+            o.resource.as_raw() as usize,
+            o.heap.as_ref().map_or(0, |h| h.0.as_raw() as usize),
+        )
+    };
+    ops.sort_by_key(|o| (key(o), o.tile));
     for group in ops.chunk_by(|a, b| key(a) == key(b)) {
-        let coords: Vec<D3D12_TILED_RESOURCE_COORDINATE> =
-            group.iter().map(|o| D3D12_TILED_RESOURCE_COORDINATE { X: o.tile, Y: 0, Z: 0, Subresource: 0 }).collect();
-        let sizes: Vec<D3D12_TILE_REGION_SIZE> =
-            group.iter().map(|o| D3D12_TILE_REGION_SIZE { NumTiles: o.tiles, UseBox: false.into(), ..Default::default() }).collect();
-        let flags: Vec<D3D12_TILE_RANGE_FLAGS> = group
-            .iter()
-            .map(|o| if o.heap.is_some() { D3D12_TILE_RANGE_FLAG_NONE } else { D3D12_TILE_RANGE_FLAG_NULL })
-            .collect();
-        let offsets: Vec<u32> = group.iter().map(|o| o.heap.as_ref().map_or(0, |h| h.1)).collect();
-        let counts: Vec<u32> = group.iter().map(|o| o.tiles).collect();
-        let n = group.len() as u32;
-        // SAFETY: our queue, a live reserved buffer and heap; arrays of `n` each; the regions lie
-        // in the buffer and the heap ranges in the heap (pieces of it).
-        unsafe {
-            queue.UpdateTileMappings(
-                &group[0].resource,
-                n,
-                Some(coords.as_ptr()),
-                Some(sizes.as_ptr()),
-                group[0].heap.as_ref().map(|h| &h.0),
-                n,
-                Some(flags.as_ptr()),
-                Some(offsets.as_ptr()),
-                Some(counts.as_ptr()),
-                D3D12_TILE_MAPPING_FLAG_NONE,
-            );
+        if group[0].heap.is_none() {
+            if let Some(max_tiles) = max_unmap_tiles {
+                let total_tiles: u64 = group.iter().map(|o| u64::from(o.tiles)).sum();
+                if total_tiles > u64::from(max_tiles) {
+                    let ranges: Vec<(u32, u32)> = group
+                        .iter()
+                        .map(|o| (o.tile, o.tiles))
+                        .collect();
+                    for batch_ranges in unmap_batches(&ranges, max_tiles) {
+                        let batch: Vec<Op> = batch_ranges
+                            .into_iter()
+                            .map(|(tile, tiles)| Op {
+                                resource: group[0].resource.clone(),
+                                tile,
+                                tiles,
+                                heap: None,
+                            })
+                            .collect();
+                        update_group(queue, &batch);
+                    }
+                    continue;
+                }
+            }
         }
+
+        update_group(queue, group);
+    }
+}
+
+fn update_group(queue: &ID3D12CommandQueue, group: &[Op]) {
+    let coords: Vec<D3D12_TILED_RESOURCE_COORDINATE> = group
+        .iter()
+        .map(|o| D3D12_TILED_RESOURCE_COORDINATE {
+            X: o.tile,
+            Y: 0,
+            Z: 0,
+            Subresource: 0,
+        })
+        .collect();
+    let sizes: Vec<D3D12_TILE_REGION_SIZE> = group
+        .iter()
+        .map(|o| D3D12_TILE_REGION_SIZE {
+            NumTiles: o.tiles,
+            UseBox: false.into(),
+            ..Default::default()
+        })
+        .collect();
+    let flags: Vec<D3D12_TILE_RANGE_FLAGS> = group
+        .iter()
+        .map(|o| {
+            if o.heap.is_some() {
+                D3D12_TILE_RANGE_FLAG_NONE
+            } else {
+                D3D12_TILE_RANGE_FLAG_NULL
+            }
+        })
+        .collect();
+    let offsets: Vec<u32> = group
+        .iter()
+        .map(|o| o.heap.as_ref().map_or(0, |h| h.1))
+        .collect();
+    let counts: Vec<u32> = group.iter().map(|o| o.tiles).collect();
+    let n = group.len() as u32;
+    // SAFETY: our queue and a live reserved buffer; mappings also have a live heap; arrays of n
+    // each, with regions in the buffer and mapped heap ranges in the heap.
+    unsafe {
+        queue.UpdateTileMappings(
+            &group[0].resource,
+            n,
+            Some(coords.as_ptr()),
+            Some(sizes.as_ptr()),
+            group[0].heap.as_ref().map(|h| &h.0),
+            n,
+            Some(flags.as_ptr()),
+            Some(offsets.as_ptr()),
+            Some(counts.as_ptr()),
+            D3D12_TILE_MAPPING_FLAG_NONE,
+        );
     }
 }
 
@@ -700,5 +763,84 @@ mod span_tests {
     fn overflowing_span_end_saturates_at_buffer_end() {
         assert_eq!(span_chunks(16, 4, 15, u64::MAX), Some((3, 3)));
         assert_eq!(span_chunks(16, 4, 8, u64::MAX), Some((2, 3)));
+    }
+}
+
+fn unmap_batches(ranges: &[(u32, u32)], max_tiles: u32) -> Vec<Vec<(u32, u32)>> {
+    assert!(max_tiles > 0, "unmap batch tile limit must be nonzero");
+
+    let mut batches = Vec::new();
+    let mut batch = Vec::new();
+    let mut batch_tiles = 0;
+
+    for &(start_tile, tile_count) in ranges {
+        let mut next_tile = start_tile;
+        let mut remaining = tile_count;
+        while remaining > 0 {
+            let available = max_tiles - batch_tiles;
+            let count = remaining.min(available);
+            batch.push((next_tile, count));
+            next_tile = next_tile
+                .checked_add(count)
+                .expect("sparse tile ranges must fit in u32");
+            remaining -= count;
+            batch_tiles += count;
+
+            if batch_tiles == max_tiles {
+                batches.push(std::mem::take(&mut batch));
+                batch_tiles = 0;
+            }
+        }
+    }
+
+    if !batch.is_empty() {
+        batches.push(batch);
+    }
+    batches
+}
+
+#[cfg(test)]
+mod unmap_batch_tests {
+    use super::{unmap_batches, WINE_AMD_UNMAP_MAX_BYTES, WINE_AMD_UNMAP_MAX_TILES};
+
+    #[test]
+    fn wine_amd_limit_is_8_mib() {
+        assert_eq!(WINE_AMD_UNMAP_MAX_BYTES, 8 * 1024 * 1024);
+        assert_eq!(WINE_AMD_UNMAP_MAX_TILES, 128);
+    }
+
+    #[test]
+    fn splits_a_16_mib_unmap_into_two_8_mib_batches() {
+        let max_tiles = WINE_AMD_UNMAP_MAX_TILES;
+        assert_eq!(
+            unmap_batches(&[(0, max_tiles * 2)], max_tiles),
+            vec![vec![(0, max_tiles)], vec![(max_tiles, max_tiles)]],
+        );
+    }
+
+    #[test]
+    fn keeps_two_adjacent_4_mib_ranges_in_one_8_mib_batch() {
+        let max_tiles = WINE_AMD_UNMAP_MAX_TILES;
+        let half = max_tiles / 2;
+        assert_eq!(
+            unmap_batches(&[(0, half), (half, half)], max_tiles),
+            vec![vec![(0, half), (half, half)]],
+        );
+    }
+
+    #[test]
+    fn splits_oversized_ranges_and_preserves_tile_order() {
+        let max_tiles = WINE_AMD_UNMAP_MAX_TILES;
+        assert_eq!(
+            unmap_batches(&[(0, 64), (64, 80), (200, 20)], max_tiles),
+            vec![vec![(0, 64), (64, 64)], vec![(128, 16), (200, 20)]],
+        );
+    }
+
+    #[test]
+    fn ignores_empty_ranges() {
+        let max_tiles = WINE_AMD_UNMAP_MAX_TILES;
+        assert!(unmap_batches(&[], max_tiles).is_empty());
+        assert!(unmap_batches(&[(0, 0)], max_tiles).is_empty());
     }
 }
