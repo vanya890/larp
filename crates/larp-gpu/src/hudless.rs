@@ -132,12 +132,12 @@ fn in_flight_window(streamline_live: bool, sl_buffers: u32) -> usize {
     if streamline_live { (sl_buffers as usize).clamp(2, 8) } else { 1 }
 }
 
-/// Ring slot count for present-time allocations (`plane_copy`, `ui_target`):
-/// always at least `in_flight + 1` (minimum 4) so at least one slot has aged
-/// past every in-flight present.
+/// Ring slot count for present-time allocations (`plane_copy`, `ui_target`).
+/// It covers the Streamline lease window (`buffers + 2`) plus the next allocation.
+/// The extra slot keeps allocation available until the oldest lease is evicted.
 #[inline]
 fn ring_len(in_flight: usize) -> usize {
-    (in_flight + 1).max(4)
+    (in_flight + 3).max(4)
 }
 
 /// Ring slot count for draw-time allocations (`before_target_draw`), which run
@@ -145,7 +145,7 @@ fn ring_len(in_flight: usize) -> usize {
 /// an extra command list ahead of the current present never hits `HUD_BUSY`.
 #[inline]
 fn async_ring_len(in_flight: usize) -> usize {
-    (in_flight + 2).max(4)
+    (in_flight + 4).max(4)
 }
 
 /// Picks the first ring slot starting at `start` that is neither externally
@@ -632,7 +632,7 @@ mod tests {
         for buffers in [4u32, 8u32] {
             let in_flight = in_flight_window(true, buffers);
             let len = ring_len(in_flight);
-            assert_eq!(len, buffers as usize + 1);
+            assert_eq!(len, buffers as usize + 3);
             let mut last_presented = vec![0u64; len];
             // Simulate 16 consecutive presents where frame N+1 records while
             // PRESENT_SEQ is still N (before present N+1 stamps its slot).
@@ -653,6 +653,16 @@ mod tests {
     }
 
     #[test]
+    fn present_rings_cover_retained_leases_before_the_oldest_is_evicted() {
+        for buffers in 2u32..=8 {
+            let in_flight = in_flight_window(true, buffers);
+            let retained = buffers as usize + 2; // slfg::kept_limit(buffers)
+            assert!(ring_len(in_flight) >= retained + 1, "buffers={buffers}");
+            assert_eq!(async_ring_len(in_flight), ring_len(in_flight) + 1);
+        }
+    }
+
+    #[test]
     fn ring_skips_busy_slots_and_resets_cleanly_on_replacement() {
         let mut last_presented = vec![0u64; 5];
         last_presented[0] = 10;
@@ -669,7 +679,7 @@ mod tests {
         for buffers in [4u32, 8u32] {
             let in_flight = in_flight_window(true, buffers);
             let len = async_ring_len(in_flight);
-            assert_eq!(len, buffers as usize + 2);
+            assert_eq!(len, buffers as usize + 4);
             let mut last_presented = vec![0u64; len];
             // Fill `in_flight` most recent presents (seq 1..=in_flight).
             for s in 1..=in_flight {
