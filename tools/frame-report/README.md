@@ -36,10 +36,6 @@ The JSON summary reports frame-weighted means and unweighted window
 distribution (`median_window_gpu_wait_ms`, `p95_window_gpu_wait_ms`,
 `peak_window_gpu_wait_ms`, and equivalent `gpu_busy_pct` fields). CSV retains
 each window value.
-The JSON summary reports frame-weighted means and unweighted window
-distribution (`median_window_gpu_wait_ms`, `p95_window_gpu_wait_ms`,
-`peak_window_gpu_wait_ms`, and equivalent `gpu_busy_pct` fields). CSV retains
-each window value.
 
 Detailed queue-timing columns need `LARP_CARD_TIMES=1` and a matching frame
 count. The logger lists only the heaviest zones. A missing metric stays
